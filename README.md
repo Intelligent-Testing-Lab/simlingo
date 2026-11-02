@@ -45,7 +45,8 @@ This repository is based on [Carla Garage](https://github.com/autonomousvision/c
 6. [Evaluation](#evaluation)
     - [Closed-loop driving/ Bench2Drive](#bench2drive)
     - [Language eval](#language-eval)
-7. [Citations](#citations)
+7. [Offline inference](#offline-inference)
+8. [Citations](#citations)
    
    
 ## Setup
@@ -220,6 +221,61 @@ NOTE: Files might get cleaned at some point in the future (maybe not, depending 
 
 Entry point for the language evaluation is [simlingo_training/eval.py](simlingo_training/eval.py). Please change the variable `eval_mode` to `QA`, `commentary` or `Dreaming`.
 Afterwards, to obtain the metrics you can run [simlingo_training/eval_metrics.py](simlingo_training/eval_metrics.py). For this you first need to specify an OpenAI key here: [simlingo_training/utils/gpt_eval.py](simlingo_training/utils/gpt_eval.py)
+
+
+## Offline inference
+If you don't have access to a CARLA server but want to run the SimLingo agent on RGB images (e.g. from a dataset, a video, or a different simulator), you can use the offline inference module. It mirrors the input pipeline, prompt construction and control logic of the closed-loop CARLA agent, but replaces the CARLA sensors with values you pass in:
+
+- **RGB image(s)** (front camera, RGB)
+- **speed** in m/s
+- optionally **position** + **heading** (world/CARLA coordinates) and a **route** (list of world waypoints) to derive the navigation target point, or a **command** string (command mode), or an ego-frame **target point** directly
+
+The output per image is the vehicle **controls** (`steer`, `throttle`, `brake`) and the **planned trajectory** (`pred_route`, predicted waypoints in the ego frame in meters; `pred_route_world` if a position was given), plus the model's chain-of-thought `language` and the exact `prompt` that was used.
+
+**CLI** (single image or a folder of images): [team_code/run_offline_inference.py](team_code/run_offline_inference.py)
+```bash
+# single image, command mode
+python -m team_code.run_offline_inference \
+    --checkpoint outputs/simlingo/checkpoints/epoch=013.ckpt/pytorch_model.pt \
+    --images path/to/image.png \
+    --speed 8.4 --command "follow the road" \
+    --out offline_out --visualize
+
+# folder of images with per-frame metadata (speed, heading, position, route, command)
+python -m team_code.run_offline_inference \
+    --checkpoint outputs/simlingo/checkpoints/epoch=013.ckpt/pytorch_model.pt \
+    --images path/to/images_dir \
+    --meta path/to/meta.json \
+    --route-as target_point --out offline_out --visualize
+```
+This writes `offline_out/predictions.json` (controls + trajectory + language per frame) and, with `--visualize`, the input images with the predicted trajectory overlaid (`offline_out/viz/`).
+
+**Python API**: [team_code/offline_agent.py](team_code/offline_agent.py)
+```python
+from team_code.offline_agent import OfflineLingoAgent
+
+agent = OfflineLingoAgent("outputs/simlingo/checkpoints/epoch=013.ckpt/pytorch_model.pt")
+
+out = agent.predict(
+    image=image_rgb,        # (H, W, 3) RGB numpy array, PIL image or file path
+    speed=8.4,              # m/s
+    position=(12.5, -4.2),  # world coords (CARLA frame), optional
+    heading=0.42,           # ego yaw in radians, optional
+    route=[[15.0, -4.2], [20.0, -4.5], [30.0, -5.0]],  # world waypoints, optional
+    command="go left at the next intersection in 25 meters",  # optional (command mode)
+    target_point=(8.0, 0.0),  # ego-frame target waypoint, optional (highest priority)
+    custom_prompt="stop for the pedestrian",  # optional instruction-following text
+)
+out["steer"], out["throttle"], out["brake"]   # controls
+out["pred_route"]                              # (F, 2) planned trajectory, ego frame, meters
+out["pred_route_world"]                        # (F, 2) in world coords (if position given)
+out["language"]                                # model's chain-of-thought text
+```
+Notes:
+- Requires the same Python environment as training/eval (torch, transformers, ...), but **no CARLA installation and no running CARLA server**.
+- The model weights, the InternVL2 cache (`pretrained/`) and the checkpoint's `.hydra/config.yaml` must be available; see [Setup](#setup) and the checkpoint download in [Evaluation](#evaluation).
+- `--route-as` selects `target_point` (default, target waypoint is encoded as a `<TARGET_POINT>` token) or `command` (natural-language navigation) mode.
+- When no route / target point is given, a straight-ahead target point (~8 m ahead) is used to approximate "follow the road".
 
 
 ## Citations
