@@ -63,6 +63,8 @@ def parse_args():
     parser.add_argument("--device", default=None, help="cuda or cpu (default: cuda if available)")
     parser.add_argument("--pretrained-cache-dir", default="pretrained",
                         help="Root of the InternVL2 cache dir (default: pretrained)")
+    parser.add_argument("--model-eval", action="store_true",
+                        help="Put the model in eval mode (default off, matching the closed-loop agent which never calls model.eval())")
     parser.add_argument("--visualize", action="store_true",
                         help="Save the input image with the predicted trajectory overlaid")
     return parser.parse_args()
@@ -119,11 +121,24 @@ def resolve_entry(meta, index, filename, args):
 
 def visualize(frame, image_path, out_dir, arial_ttf):
     """Overlays the predicted trajectory on the image (same projection as LingoAgent DEBUG viz)."""
+    from PIL import Image
+    image = Image.open(image_path).convert("RGB")
+    out_file = Path(out_dir) / Path(image_path).name
+    _draw_prediction_on_image(frame, np.asarray(image), out_file, arial_ttf)
+
+
+def visualize_array(frame, image_rgb, out_file, arial_ttf):
+    """Like visualize(), but takes an in-memory RGB array (e.g. a decoded video frame)."""
+    _draw_prediction_on_image(frame, np.asarray(image_rgb), Path(out_file), arial_ttf)
+
+
+def _draw_prediction_on_image(frame, image_rgb, out_file, arial_ttf):
+    """Core overlay renderer: trajectory dots + prompt/answer text panel."""
     from PIL import Image, ImageDraw, ImageFont
     import textwrap
     from team_code.simlingo_utils import get_camera_intrinsics, project_points
 
-    image = Image.open(image_path).convert("RGB")
+    image = Image.fromarray(image_rgb)
     W, H = image.size
     draw = ImageDraw.Draw(image)
 
@@ -164,9 +179,9 @@ def visualize(frame, image_path, out_dir, arial_ttf):
     for idx, line in enumerate(lines):
         canvas_draw.text((10, 20 + y_dist * idx), line, font=font, fill=(255, 255, 255))
 
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    canvas.save(out_dir / Path(image_path).name)
+    out_file = Path(out_file)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(str(out_file))
 
 
 def main():
@@ -184,6 +199,7 @@ def main():
         eval_route_as=args.route_as,
         use_cot=None if not args.no_cot else False,
         pretrained_cache_dir=args.pretrained_cache_dir,
+        model_eval=args.model_eval,
     )
     print(f"Agent ready on {agent.device}. eval_route_as={agent.config.eval_route_as}, use_cot={agent.config.use_cot}")
 

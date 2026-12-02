@@ -215,27 +215,56 @@ class OfflineRoutePlanner(object):
             self.route_distances.append(float(np.hypot(diff[0], diff[1])))
 
     def run_step(self, position):
-        """Returns the remaining route (deque of (pos, cmd)) for the given ego position."""
+        """
+        Returns the remaining route (deque of (pos, cmd)) starting from the
+        point just beyond the target (farthest point within min_distance of
+        the ego). Handles routes where the ego is not at the start (e.g. a
+        full loop route from records.json.gz).
+        """
         position = np.asarray(position, dtype=float).ravel()[:2]
-        if len(self.route) <= 2:
+        n = len(self.route)
+        if n <= 2:
             return self.route
 
-        to_pop = 0
+        # Find the ego's nearest route index
+        ego_idx = 0
+        best_d = float("inf")
+        for i in range(n):
+            d = float(np.hypot(self.route[i][0][0] - position[0],
+                               self.route[i][0][1] - position[1]))
+            if d < best_d:
+                best_d = d
+                ego_idx = i
+
+        # Walk forward from ego_idx, find the farthest point within min_distance
+        to_pop = ego_idx
         farthest_in_range = -np.inf
         cumulative_distance = 0.0
-        for i in range(1, len(self.route)):
+        for offset in range(1, n):
+            i = (ego_idx + offset) % n
             if cumulative_distance > self.max_distance:
                 break
+            # Arc distance from previous point
+            prev_i = (ego_idx + offset - 1) % n
+            if offset == 1:
+                # First segment: from ego position to first route point ahead
+                cumulative_distance = float(np.hypot(
+                    self.route[i][0][0] - position[0],
+                    self.route[i][0][1] - position[1]))
+            else:
+                cumulative_distance += float(np.hypot(
+                    self.route[i][0][0] - self.route[prev_i][0][0],
+                    self.route[i][0][1] - self.route[prev_i][0][1]))
 
-            cumulative_distance += self.route_distances[i]
+            euclid = float(np.hypot(
+                self.route[i][0][0] - position[0],
+                self.route[i][0][1] - position[1]))
 
-            diff = self.route[i][0] - position
-            distance = float(np.hypot(diff[0], diff[1]))
-
-            if farthest_in_range < distance <= self.min_distance:
-                farthest_in_range = distance
+            if farthest_in_range < euclid <= self.min_distance:
+                farthest_in_range = euclid
                 to_pop = i
 
+        # Pop all points up to and including the target
         for _ in range(to_pop):
             if len(self.route) > 2:
                 self.route.popleft()
@@ -292,6 +321,10 @@ class OfflineLingoAgent:
         Root for the InternVL2 cache (default ``pretrained``). Must contain
         (or be able to download) the HF repo of the vision model, including
         its ``conversation.py``.
+    model_eval:
+        If True, the model is put in eval mode after loading. Default is
+        False to match the closed-loop evaluation, which never calls
+        ``model.eval()``.
     """
 
     def __init__(self,
@@ -299,7 +332,8 @@ class OfflineLingoAgent:
                  device=None,
                  eval_route_as=None,
                  use_cot=None,
-                 pretrained_cache_dir="pretrained"):
+                 pretrained_cache_dir="pretrained",
+                 model_eval=False):
         self.checkpoint_path = str(checkpoint_path)
         self.device = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
         self.pretrained_cache_dir = pretrained_cache_dir
@@ -361,7 +395,11 @@ class OfflineLingoAgent:
         ).to(self.device)
         torch.set_default_dtype(default_dtype)
         self.model.load_state_dict(self._load_state_dict(self.checkpoint_path))
-        self.model.eval()
+        # The closed-loop agent (agent_simlingo.py) never calls model.eval(), so
+        # open-loop inference keeps the model in train mode by default for parity.
+        # Set model_eval=True to opt into eval mode.
+        if model_eval:
+            self.model.eval()
 
         # Number of image tokens per patch (same computation as LingoAgent)
         tmp_config = AutoConfig.from_pretrained(self.cfg.model.vision_model.variant, trust_remote_code=True)
@@ -804,3 +842,17 @@ class OfflineLingoAgent:
         self.image_buffer.clear()
         self.route_planner = OfflineRoutePlanner(min_distance=self.route_planner.min_distance,
                                                  max_distance=self.route_planner.max_distance)
+
+    def reset_controls(self):
+        """
+        Resets only the PID controller state (speed + lateral steering).
+
+        In open-loop evaluation the control computed for a frame is never
+        executed in a simulator, so there is no feedback between consecutive
+        frames. Resetting the PID buffers before each frame makes every
+        frame's control a function of that frame alone (fresh integral/
+        derivative state), which is the desired semantics when comparing
+        sequences of footage. Call between sequences for a full reset.
+        """
+        self.speed_controller.reset()
+        self.turn_controller.reset()
