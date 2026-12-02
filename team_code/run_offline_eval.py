@@ -235,27 +235,6 @@ class FrameSource:
 # Dataset metadata (measurements / records)
 # -----------------------------------------------------------------------------
 
-def load_measurements(dataset_root):
-    """Loads measurements/*.json[.gz] in natural order; returns [] if absent."""
-    mdir = dataset_root / "measurements"
-    if not mdir.is_dir():
-        return []
-    files = sorted((p for p in mdir.iterdir()
-                    if p.is_file() and (p.name.endswith(".json") or p.name.endswith(".json.gz"))),
-                   key=natural_key)
-    measurements = []
-    for f in files:
-        try:
-            if f.name.endswith(".gz"):
-                text = gzip.open(f, "rt").read()
-            else:
-                text = f.read_text()
-            measurements.append(json.loads(text))
-        except Exception as e:
-            print(f"warning: could not parse measurement file {f}: {e}", file=sys.stderr)
-    return measurements
-
-
 def load_full_route(dataset_root):
     """
     Loads the full dense route (list of [x, y] world waypoints) from
@@ -306,48 +285,21 @@ def load_frame_states(dataset_root):
     return out
 
 
-def map_frames_to_measurements(n_frames, measurements, frame_states=None):
+def resolve_frame_meta(index, frame_id, frame_states, meta_override, args):
     """
-    Maps each frame index to the index of the best matching measurement.
+    Resolves per-frame inputs from (in priority order):
+      1. --meta override (per-frame JSON)
+      2. Per-frame state from records.json.gz
+      3. CLI defaults (--speed, --command, --target-point)
 
-    Prefers nearest-ego-position matching (needs per-frame positions); falls
-    back to a proportional index mapping when positions are unavailable.
-    Returns a list of measurement indices (or None per frame if there are no
-    measurements).
-    """
-    n = len(measurements)
-    if n == 0:
-        return [None] * n_frames
-    if n == 1:
-        return [0] * n_frames
-    if frame_states is not None and len(frame_states) == n_frames:
-        fp = np.array([st["pos"][:2] for st in frame_states], dtype=float)
-        mp = np.array([m.get("pos_global", [0.0, 0.0])[:2] for m in measurements], dtype=float)
-        d = np.linalg.norm(fp[:, None, :] - mp[None, :, :], axis=2)
-        return d.argmin(axis=1).astype(int).tolist()
-    if n_frames <= 1:
-        return [0] * n_frames
-    return [int(round(i * (n - 1) / (n_frames - 1))) for i in range(n_frames)]
-
-
-def resolve_frame_meta(index, frame_id, measurements, meas_index, frame_states, meta_override, args):
-    """
-    Resolves per-frame inputs.
-
-    Priority for speed / position / heading (per-frame state is primary):
-      meta_override > frame_states (records.json.gz) > measurement > CLI default
-
-    Priority for target_point (only available in measurements):
-      meta_override > measurement.aim_wp > --target-point CLI
-
-    Priority for command / route:
-      meta_override > measurement > CLI
+    The target point is NOT resolved here — it is computed by the agent's
+    route planner from the full_route. This field is only set if the user
+    provides an explicit --target-point or --meta override.
     """
     m = {}
     if isinstance(meta_override, dict):
         m = meta_override.get(str(index)) or meta_override.get(frame_id) or {}
 
-    meas = measurements[meas_index] if (meas_index is not None and meas_index < len(measurements)) else {}
     state = frame_states[index] if (frame_states is not None and index < len(frame_states)) else {}
 
     if args.target_point is not None:
@@ -355,12 +307,7 @@ def resolve_frame_meta(index, frame_id, measurements, meas_index, frame_states, 
     else:
         target_point_fallback = None
 
-    # Per-frame ego state (records.json.gz) is the primary source —
-    # it has a value for every frame. The measurement (saved every ~5
-    # frames) is a coarser snapshot and is only authoritative for
-    # aim_wp and command, which are not in the per-frame states.
-    #
-    # Note: use explicit `is not None` checks (not `or` chains) because
+    # Use explicit `is not None` checks (not `or` chains) because
     # 0.0 is falsy in Python and a valid speed/heading would be skipped.
     def first_non_none(*values):
         for v in values:
@@ -368,30 +315,21 @@ def resolve_frame_meta(index, frame_id, measurements, meas_index, frame_states, 
                 return v
         return None
 
-    speed = first_non_none(
-        m.get("speed"), state.get("speed"), meas.get("speed"), args.speed)
+    speed = first_non_none(m.get("speed"), state.get("speed"), args.speed)
     position = first_non_none(
         m.get("position"),
-        state["pos"][:2] if "pos" in state else None,
-        meas.get("pos_global"))
-    heading = first_non_none(
-        m.get("heading"), state.get("yaw"), meas.get("theta"), 0.0)
-    # aim_wp is the ego-frame target point (meters ahead). The measurement's
-    # "target_point" key holds a different quantity (distance/world-coord) and
-    # must NOT be used here.
-    target_point = first_non_none(
-        m.get("target_point"), meas.get("aim_wp"), target_point_fallback)
-    route = first_non_none(m.get("route"), meas.get("route"))
-    command = first_non_none(m.get("command"), meas.get("command"), args.command)
+        state["pos"][:2] if "pos" in state else None)
+    heading = first_non_none(m.get("heading"), state.get("yaw"), 0.0)
+    target_point = first_non_none(m.get("target_point"), target_point_fallback)
+    command = first_non_none(m.get("command"), args.command)
 
     return {
         "speed": float(speed) if speed is not None else 0.0,
         "position": position,
         "heading": float(heading) if heading is not None else 0.0,
         "target_point": target_point,
-        "route": route,
+        "route": m.get("route"),
         "command": command,
-        "measurement_index": meas_index,
     }
 
 
@@ -487,17 +425,20 @@ def main():
         print(f"Images: {len(source.image_files)}")
 
     # dataset metadata (only for dataset roots)
-    measurements, frame_states, full_route = [], None, None
+    frame_states, full_route = None, None
     if source.dataset_root is not None:
-        measurements = load_measurements(source.dataset_root)
         frame_states = load_frame_states(source.dataset_root)
         full_route = load_full_route(source.dataset_root)
-        print(f"Measurements: {len(measurements)}"
-              + (f", per-frame states: {len(frame_states)}" if frame_states else "")
-              + (f", full route: {len(full_route)} pts" if full_route else ""))
-        if not measurements and not full_route:
-            print("note: no measurements/ or full_route found; falling back to "
-                  f"--speed={args.speed}" + (f" --command={args.command!r}" if args.command else ""),
+        parts = []
+        if frame_states:
+            parts.append(f"per-frame states: {len(frame_states)}")
+        if full_route:
+            parts.append(f"full route: {len(full_route)} pts")
+        if parts:
+            print(f"Dataset: {', '.join(parts)}")
+        if not frame_states and not full_route:
+            print("note: no records.json.gz with states/full_route found; "
+                  "falling back to --speed/--command defaults",
                   file=sys.stderr)
 
     meta_override = None
@@ -527,11 +468,6 @@ def main():
 
     n_total = len(source.image_files) if source.kind != "video" else None
 
-    # frame -> measurement mapping (computed once for known-length sources)
-    meas_mapping = None
-    if n_total is not None and measurements:
-        meas_mapping = map_frames_to_measurements(n_total, measurements, frame_states)
-
     processed = 0
     failed = 0
     records = []
@@ -556,13 +492,8 @@ def main():
             print(f"[{index}] {frame_id}: SKIPPED (undecodable)", file=sys.stderr)
             continue
 
-        # per-frame inputs
-        meas_index = None
-        if meas_mapping is not None and index < len(meas_mapping):
-            meas_index = meas_mapping[index]
-
-        frame = resolve_frame_meta(index, frame_id, measurements, meas_index, frame_states,
-                                   meta_override, args)
+        # per-frame inputs (from records.json.gz states)
+        frame = resolve_frame_meta(index, frame_id, frame_states, meta_override, args)
 
         # command: dataset stores RoadOption ints; the agent expects a string in command mode
         command_arg = frame["command"]
@@ -602,7 +533,6 @@ def main():
         record = {
             "frame_index": index,
             "frame_id": frame_id,
-            "measurement_index": meas_index,
             "inputs": {
                 "speed": frame["speed"],
                 "position": frame["position"],
